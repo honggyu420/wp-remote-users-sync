@@ -1,32 +1,56 @@
 <?php
+/**
+ * Receive user updates and send local updates to connected sites.
+ *
+ * @package Wprus
+ */
 
 if ( ! defined( 'ABSPATH' ) ) {
-	exit; // Exit if accessed directly
+	exit; // Exit if accessed directly.
 }
 
+/** Handle the Update action for a connected site. */
 class Wprus_Api_Update extends Wprus_Api_Abstract {
+	/**
+	 * User fields waiting to be sent to each connected site.
+	 *
+	 * @var array
+	 */
+	protected $user_data = array();
 
 	/*******************************************************************
 	 * Public methods
 	 *******************************************************************/
 
+	/**
+	 * Register the hooks that send local user changes.
+	 *
+	 * @return void No value is returned.
+	 */
 	public function init_notification_hooks() {
-		add_action( 'profile_update', array( $this, 'notify_remote' ), PHP_INT_MAX, 2 );
-		add_action( 'add_user_role', array( $this, 'notify_remote' ), PHP_INT_MAX, 2 );
-		add_action( 'remove_user_role', array( $this, 'notify_remote' ), PHP_INT_MAX, 2 );
-		add_action( 'set_user_role', array( $this, 'notify_remote' ), PHP_INT_MAX, 2 );
+		add_action( 'shutdown', array( $this, 'notify_remote' ), PHP_INT_MAX - 100, 0 );
+		add_action( 'profile_update', array( $this, 'track_updates' ), PHP_INT_MAX - 100, 1 );
+		add_action( 'add_user_role', array( $this, 'track_updates' ), PHP_INT_MAX - 100, 1 );
+		add_action( 'remove_user_role', array( $this, 'track_updates' ), PHP_INT_MAX - 100, 1 );
+		add_action( 'set_user_role', array( $this, 'track_updates' ), PHP_INT_MAX - 100, 1 );
+		add_action( 'wp_update_user', array( $this, 'track_updates' ), PHP_INT_MAX - 100, 1 );
 
-		// There is no 'before_profile_update' action so we do what we need to do in a filter (bad practice but no choice)
 		add_filter( 'pre_user_login', array( $this, 'remove_set_user_role_action' ), 10, 1 );
 	}
 
+	/**
+	 * Receive an Update request after checking the sending site's settings.
+	 *
+	 * @return bool Whether the user was updated.
+	 */
 	public function handle_notification() {
 		$data   = $this->get_data_post();
 		$result = false;
 
 		if ( ! $this->validate( $data ) ) {
+			$this->set_response_error( 'invalid_update_request', 400 );
 			Wprus_Logger::log(
-				__( 'Create action failed - received invalid data.', 'wprus' ),
+				__( 'Create action failed - received invalid data.', 'wp-remote-users-sync' ),
 				'alert',
 				'db_log'
 			);
@@ -44,19 +68,24 @@ class Wprus_Api_Update extends Wprus_Api_Abstract {
 
 			unset( $data['username'] );
 			unset( $data['base_url'] );
+			unset( $data['roles'] );
 
 			if ( $user ) {
-				$data['ID'] = $user->ID;
+				$data['ID']         = $user->ID;
+				$data['user_login'] = $user->user_login;
+			} else {
+				$data['user_login'] = $incoming_username;
 			}
 
 			if ( $user || ( $site['incoming_actions']['create'] && ! $user ) ) {
 				$data          = $this->password_handler->handle_notification_password_data( $data, $site, $user );
 				$maybe_user_id = wp_insert_user( $data );
 			} else {
+				$this->set_response_error( 'user_not_found', 404 );
 				Wprus_Logger::log(
 					sprintf(
-						// translators: %1$s is the username ; %2$s is the caller
-						__( 'Update action failed - "%1$s" from %2$s does not exist locally and the incoming Create action is not enabled.', 'wprus' ),
+						// translators: %1$s is the username; %2$s is the caller.
+						__( 'Update action failed - "%1$s" from %2$s does not exist locally and the incoming Create action is not enabled.', 'wp-remote-users-sync' ),
 						$incoming_username,
 						$site['url']
 					),
@@ -64,7 +93,7 @@ class Wprus_Api_Update extends Wprus_Api_Abstract {
 					'db_log'
 				);
 
-				return;
+				return false;
 			}
 
 			if ( isset( $data['user_pass'] ) ) {
@@ -72,13 +101,20 @@ class Wprus_Api_Update extends Wprus_Api_Abstract {
 			}
 
 			if ( is_wp_error( $maybe_user_id ) ) {
+				$error_code = $maybe_user_id->get_error_code();
+				$error_code = in_array( $error_code, array( 'existing_user_login', 'existing_user_email' ), true ) ? $error_code : 'user_update_failed';
+
+				$this->set_response_error( $error_code, in_array( $error_code, array( 'existing_user_login', 'existing_user_email' ), true ) ? 409 : 422 );
 				Wprus_Logger::log(
-					sprintf(
-						// translators: %1$s is the error ; %2$s is the username ; %3$s is the caller
-						__( 'Update action failed - "%1$s" for user "%2$s" from %3$s.', 'wprus' ),
-						$maybe_user_id->get_error_message(),
-						$incoming_username,
-						$site['url']
+					array(
+						'message' => sprintf(
+							// translators: %1$s is the error; %2$s is the username; %3$s is the caller.
+							__( 'Update action failed - "%1$s" for user "%2$s" from %3$s.', 'wp-remote-users-sync' ),
+							$maybe_user_id->get_error_message(),
+							$incoming_username,
+							$site['url']
+						),
+						'data'    => $maybe_user_id,
 					),
 					'alert',
 					'db_log'
@@ -89,8 +125,8 @@ class Wprus_Api_Update extends Wprus_Api_Abstract {
 				Wprus_Logger::log(
 					array(
 						'message' => sprintf(
-							// translators: %1$s is the username, %2$s is the caller
-							__( 'Update action - successfully updated user "%1$s" from %2$s.', 'wprus' ),
+							// translators: %1$s is the username, %2$s is the caller.
+							__( 'Update action - successfully updated user "%1$s" from %2$s.', 'wp-remote-users-sync' ),
 							$incoming_username,
 							$site['url']
 						),
@@ -105,8 +141,8 @@ class Wprus_Api_Update extends Wprus_Api_Abstract {
 				Wprus_Logger::log(
 					array(
 						'message' => sprintf(
-							// translators: %1$s is the username ; %2$s is the caller
-							__( 'Update action aborted - performed Create action instead: "%1$s" from %2$s was not found locally.', 'wprus' ),
+							// translators: %1$s is the username; %2$s is the caller.
+							__( 'Update action aborted - performed Create action instead: "%1$s" from %2$s was not found locally.', 'wp-remote-users-sync' ),
 							$incoming_username,
 							$site['url']
 						),
@@ -120,13 +156,19 @@ class Wprus_Api_Update extends Wprus_Api_Abstract {
 			if ( ! is_wp_error( $maybe_user_id ) && $incoming_roles ) {
 				$user = get_user_by( 'ID', $maybe_user_id );
 
-				$this->role_handler->handle_notification_roles( $site, $user, $incoming_roles );
+				if ( ! $this->role_handler->handle_notification_roles( $site, $user, $incoming_roles, $error ) ) {
+					$result                            = false;
+					$error['details']['account_saved'] = true;
+
+					$this->set_response_error( $error['code'], $error['status'], $error['details'] );
+				}
 			}
 		} else {
+			$this->set_response_error( 'update_not_allowed', 403 );
 			Wprus_Logger::log(
 				sprintf(
-					// translators: %s is the url of the caller
-					__( 'Update action failed - incoming update action not enabled for %s', 'wprus' ),
+					// translators: %s is the URL of the caller.
+					__( 'Update action failed - incoming update action not enabled for %s', 'wp-remote-users-sync' ),
 					$data['base_url']
 				),
 				'alert',
@@ -137,7 +179,13 @@ class Wprus_Api_Update extends Wprus_Api_Abstract {
 		return $result;
 	}
 
-	public function notify_remote( $user_id, $old_userdata ) {
+	/**
+	 * Collect fields for a user changed on this site.
+	 *
+	 * @param int $user_id ID of the changed user.
+	 * @return void No value is returned.
+	 */
+	public function track_updates( $user_id ) {
 		$sites = $this->settings->get_sites( $this->endpoint, 'outgoing' );
 		$user  = get_user_by( 'ID', $user_id );
 
@@ -161,29 +209,56 @@ class Wprus_Api_Update extends Wprus_Api_Abstract {
 				'user_registered'      => $user->user_registered,
 				'show_admin_bar_front' => get_user_meta( $user_id, 'show_admin_bar_front', true ),
 				'locale'               => $user->locale,
-			);
-
-			Wprus_Logger::log(
-				sprintf(
-					// translators: %s is the username
-					__( 'Update action - firing action for username "%s"', 'wprus' ),
-					$user->user_login
-				),
-				'info',
-				'db_log'
+				'user_activation_key'  => empty( $user->user_activation_key ) ?
+					'' : $user->user_activation_key,
 			);
 
 			foreach ( $sites as $index => $site ) {
 				$data = $this->password_handler->handle_notify_remote_data( $data, $site );
 				$data = $this->role_handler->handle_notify_remote_data( $data, $site, $user );
 
-				$this->fire_action( $site['url'], $data );
+				$this->user_data[ $site['url'] ] = $data;
 			}
 		}
 	}
 
+	/**
+	 * Send collected user changes to connected sites.
+	 *
+	 * @return void No value is returned.
+	 */
+	public function notify_remote() {
+		$logged = false;
+
+		if ( ! empty( $this->user_data ) ) {
+
+			foreach ( $this->user_data as $site_url => $data ) {
+
+				if ( ! $logged ) {
+					Wprus_Logger::log(
+						sprintf(
+							// translators: %s is the username.
+							__( 'Update action - firing action for username "%s"', 'wp-remote-users-sync' ),
+							$data['user_login']
+						),
+						'info',
+						'db_log'
+					);
+				}
+
+				$this->fire_action( $site_url, $data );
+			}
+		}
+	}
+
+	/**
+	 * Avoid sending the same role change twice during a profile update.
+	 *
+	 * @param string $user_login Login name being processed.
+	 * @return string Unchanged login name.
+	 */
 	public function remove_set_user_role_action( $user_login ) {
-		remove_action( 'set_user_role', array( $this, 'notify_remote' ), PHP_INT_MAX );
+		remove_action( 'set_user_role', array( $this, 'notify_remote' ), PHP_INT_MAX - 100 );
 
 		return $user_login;
 	}
@@ -192,11 +267,40 @@ class Wprus_Api_Update extends Wprus_Api_Abstract {
 	 * Protected methods
 	 *******************************************************************/
 
+	/**
+	 * Keep only user fields that the Update action sends.
+	 *
+	 * @param array $data Received user fields.
+	 * @return array Accepted user fields.
+	 */
 	protected function sanitize( $data ) {
+		$accepted_fields   = array(
+			'username',
+			'base_url',
+			'user_nicename',
+			'user_url',
+			'user_email',
+			'display_name',
+			'nickname',
+			'first_name',
+			'last_name',
+			'description',
+			'rich_editing',
+			'syntax_highlighting',
+			'comment_shortcuts',
+			'admin_color',
+			'use_ssl',
+			'user_registered',
+			'show_admin_bar_front',
+			'locale',
+			'user_activation_key',
+			'user_pass',
+			'roles',
+		);
+		$data              = array_intersect_key( $data, array_fill_keys( $accepted_fields, true ) );
 		$data['user_pass'] = isset( $data['user_pass'] ) ? $data['user_pass'] : false;
-		$data['roles']     = isset( $data['roles'] ) ? $data['roles'] : array();
+		$data['roles']     = isset( $data['roles'] ) && is_array( $data['roles'] ) ? $data['roles'] : array();
 
 		return $data;
 	}
-
 }

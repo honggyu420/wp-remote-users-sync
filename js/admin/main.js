@@ -4,7 +4,7 @@ jQuery(document).ready(function($) {
 	if ( WPRUS.debug ) {
 		$('body').addClass('wprus-debug');
 	}
-	
+
 	var toggleUI        = function() {
 			$('.wprus-togglable').hide();
 			$('.' + $('.nav-tab-active').data('toggle')).show();
@@ -28,7 +28,10 @@ jQuery(document).ready(function($) {
 			$.ajax({
 				url: WPRUS.ajax_url,
 				type: 'POST',
-				data: { action: 'wprus_refresh_logs' },
+				data: {
+					nonce : $('#wprus_logs_nonce').val(),
+					action: 'wprus_refresh_logs'
+				},
 				success: function(response) {
 
 					if ( response.success ) {
@@ -69,6 +72,7 @@ jQuery(document).ready(function($) {
 
 	toggleUI();
 
+	$('#encryption, #browser_support').removeClass('closed');
 	$('#postbox-container-2 .wprus-site').closest('.postbox').addClass('closed');
 
 	$('#normal-sortables').on('click', '.handlediv, .wprus-site .hndle', function(e) {
@@ -81,7 +85,7 @@ jQuery(document).ready(function($) {
 		e.preventDefault();
 
 		var r = window.confirm(WPRUS.delete_site_confirm);
-			
+
 		if (r) {
 			$(this).closest('.wprus-site').remove();
 		}
@@ -104,7 +108,7 @@ jQuery(document).ready(function($) {
 		}
 
 		var site   = $('#postbox-container-2 .wprus-site-template').clone(),
-			siteId = $('.wprus-site').length;
+			siteId = $('.postbox.wprus-site').length;
 
 		site.find('input, select').each(function(idv, el) {
 			var element = $(el);
@@ -144,62 +148,142 @@ jQuery(document).ready(function($) {
 		});
 	});
 
-	$('#normal-sortables').on('change', '.action-checkbox input', function() {
-		var checkbox = $(this),
-			row      = checkbox.closest('tr'),
-			button   = row.find('.action-test button');
-
-		row.find('.action-test-result span').hide();
-
-		if ( checkbox.prop('checked') ) {
-			button.removeAttr('disabled');
-		} else {
-			button.attr('disabled', 'disabled');
-		}
-	});
-
-	$('#normal-sortables').on('click', '.action-test button', function(e) {
+	$('#normal-sortables').on('click', '.wprus-match-outgoing-meta', function(e) {
 		e.preventDefault();
 
 		var button = $(this),
-			dataContainer = button.parent(),
-			row           = button.closest('tr'),
-			data          = {
-				site_url  : button.closest('.wprus-container').data('url'),
-				direction : dataContainer.data('direction'),
-				data      : { username: WPRUS.username },
-				action    : 'wprus_' + dataContainer.data('action') + '_notify_ping_remote',
-			};
+			row    = button.closest('.row-incoming-metadata'),
+			select = row.find('select.wprus-select-tag'),
+			site   = button.closest('.wprus-container');
 
-		button.attr('disabled', 'disabled');
-		row.find('.failure').hide();
-		row.find('.success').hide();
+		button.prop('disabled', true);
 
 		$.ajax({
 			url: WPRUS.ajax_url,
 			type: 'POST',
-			data: data,
+			data: {
+				action: 'wprus_admin_notify_outgoing_meta_remote',
+				nonce: $('#wprus_test_nonce').val(),
+				site_url: site.data('url')
+			},
 			success: function(response) {
+				if (!response.success) {
+					window.alert(response.data || WPRUS.undefined_error);
+					return;
+				}
 
-				if ( response.success ) {
-					row.find('.success').show();
+				if (!Array.isArray(response.data)) {
+					window.alert(WPRUS.undefined_error);
+					return;
+				}
+
+				if (!response.data.length) {
+					window.alert(WPRUS.no_outgoing_meta);
+					return;
+				}
+
+				response.data.forEach(function(key) {
+					var option = select.find('option').filter(function() {
+						return this.value === key;
+					});
+
+					if (option.length) {
+						option.prop('selected', true);
+					} else {
+						select.append(new Option(key, key, true, true));
+					}
+				});
+
+				select.trigger('change');
+			},
+			error: function() {
+				window.alert(WPRUS.undefined_error);
+			},
+			complete: function() {
+				button.prop('disabled', false);
+			}
+		});
+	});
+
+	$('#normal-sortables').on('change', '.action-checkbox input', function() {
+		$(this).closest('.wprus-container').find('.wprus-site-test-result').empty().removeClass('success warning failure');
+	});
+
+	$('#normal-sortables').on('click', '.wprus-site-test button', function(e) {
+		e.preventDefault();
+
+		var button   = $(this),
+			container = button.closest('.wprus-container'),
+			result    = container.find('.wprus-site-test-result'),
+			spinner   = button.siblings('.spinner'),
+			actions   = {
+				incoming: {},
+				outgoing: {}
+			};
+
+		container.find('.wprus-actions tr').each(function() {
+			var row = $(this);
+
+			actions[row.data('direction')][row.data('action')] = row.find('input').prop('checked') ? 1 : 0;
+		});
+
+		result.empty().removeClass('success warning failure');
+		button.prop('disabled', true);
+		spinner.addClass('is-active');
+
+		$.ajax({
+			url: WPRUS.ajax_url,
+			type: 'POST',
+			data: {
+				nonce: $('#wprus_test_nonce').val(),
+				site_url: container.data('url'),
+				data: {
+					username: WPRUS.username,
+					actions: actions
+				},
+				action: 'wprus_admin_notify_test_remote'
+			},
+			success: function(response) {
+				if (response.success) {
+				result.addClass('success').text(WPRUS.test_success);
+					return;
+				}
+
+				var data     = response.data || {},
+					failures = data.details && data.details.failures,
+					list     = $('<ul>');
+
+				if (Array.isArray(failures)) {
+					result.addClass('warning').append($('<strong>').text(WPRUS.test_mismatches));
+					result.append($('<p>').text(WPRUS.test_mismatch_details));
+					$.each(failures, function(index, failure) {
+						var row = container.find('.wprus-actions tr').filter(function() {
+							return $(this).data('direction') === failure.direction && $(this).data('action') === failure.action;
+						}),
+							label = row.length ? row.closest('.incoming_actions, .outgoing_actions').find('h4').first().text() + ' — ' + row.find('.action-label').text() : failure.direction + ' — ' + failure.action,
+							message = failure.local_enabled ? WPRUS.test_remote_disabled : WPRUS.test_remote_enabled;
+
+						list.append($('<li>').append($('<strong>').text(label + ': ')).append(document.createTextNode(message)));
+					});
+					result.append(list);
 				} else {
-					row.find('.failure').show();
-					setTimeout(function() {
-						window.alert( response.data );
-					}, 10);	
+					var message = 'wprus_unknown_admin_action' === data.code ? WPRUS.test_unknown_action : data.message || data || WPRUS.undefined_error;
+
+					result.addClass('failure').append($('<strong>').text(WPRUS.test_unavailable));
+					result.append($('<p>').text(message));
 				}
 			},
 			error: function(jqXHR, textStatus) {
-				row.find('.success').hide();
-				row.find('.failure').show();
-				setTimeout(function() {
-					window.alert( WPRUS.undefined_error );
-				}, 10);
+				var data = jqXHR.responseJSON && jqXHR.responseJSON.data;
+				var message = data && data.message || data || WPRUS.undefined_error;
+
+				result.addClass('failure').append($('<strong>').text(WPRUS.test_unavailable));
+				result.append($('<p>').text(message));
 				WPRUS.debug && console.log(textStatus);
 			},
 			complete: function() {
-				button.removeAttr('disabled');
+				button.prop('disabled', false);
+				spinner.removeClass('is-active');
 				refreshLogs();
 			}
 		});
@@ -228,7 +312,7 @@ jQuery(document).ready(function($) {
 		$.ajax({
 			url: WPRUS.ajax_url,
 			type: 'POST',
-			data: { action: 'wprus_clear_logs' },
+			data: { action: 'wprus_clear_logs', nonce: $('#wprus_logs_nonce').val() },
 			error: function(jqXHR, textStatus) {
 				WPRUS.debug && console.log(textStatus);
 			},
@@ -317,7 +401,7 @@ jQuery(document).ready(function($) {
 
 	$('#wprus_import_file').on('change', function() {
 		var fileinput = $(this);
-		
+
 		if (0 < fileinput.prop('files').length) {
 			$('#wprus_import_file_filename').val(fileinput.prop('files')[0].name);
 			$('#wprus_import_file_trigger').removeAttr('disabled');
@@ -365,7 +449,7 @@ jQuery(document).ready(function($) {
 
 				valid = false;
 			}
-			
+
 		} else {
 			window.alert(WPRUS.invalid_file);
 
@@ -386,7 +470,7 @@ jQuery(document).ready(function($) {
 				contentType: false,
 				processData: false,
 				success: function(response) {
-					
+
 					if (response.data) {
 
 						if (response.data.message) {
@@ -491,6 +575,25 @@ jQuery(document).ready(function($) {
 	}
 
 	updateBrowserSupportUI();
+
+	// Toggle all actions functionality
+	$('#normal-sortables').on('click', '.wprus-site-footer .toggle', function(e) {
+		e.preventDefault();
+
+		var toggle = $(this),
+			container = toggle.closest('.wprus-site'),
+			checkboxes = container.find('.wprus-actions .action-checkbox input');
+
+		if (toggle.hasClass('uncheck')) {
+			// Uncheck all checkboxes
+			checkboxes.prop('checked', false).trigger('change');
+			toggle.removeClass('uncheck').addClass('check');
+		} else if (toggle.hasClass('check')) {
+			// Check all checkboxes
+			checkboxes.prop('checked', true).trigger('change');
+			toggle.removeClass('check').addClass('uncheck');
+		}
+	});
 
 	$('.wprus-ui-wait').show();
 });

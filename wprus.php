@@ -1,17 +1,19 @@
 <?php
-/*
+/**
 Plugin Name: WP Remote Users Sync
 Plugin URI: https://github.com/froger-me/wp-remote-users-sync
-Description: Synchronise WordPress Users across Multiple Sites.
-Version: 1.2.8
+Description: Synchronise WordPress users across connected sites while checking account identities before registration and incoming changes.
+Version: 2.4.1
 Author: Alexandre Froger
 Author URI: https://froger.me/
-Text Domain: wprus
+Text Domain: wp-remote-users-sync
 Domain Path: /languages
-*/
+
+ * @package Wprus
+ */
 
 if ( ! defined( 'ABSPATH' ) ) {
-	exit; // Exit if accessed directly
+	exit; // Exit if accessed directly.
 }
 
 if ( ! defined( 'WPRUS_PLUGIN_PATH' ) ) {
@@ -22,6 +24,10 @@ if ( ! defined( 'WPRUS_PLUGIN_URL' ) ) {
 	define( 'WPRUS_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 }
 
+if ( ! defined( 'WPRUS_PLUGIN_BASEFILE' ) ) {
+	define( 'WPRUS_PLUGIN_FILE', plugin_basename( __FILE__ ) );
+}
+
 require_once WPRUS_PLUGIN_PATH . 'functions.php';
 require_once WPRUS_PLUGIN_PATH . 'inc/class-wprus.php';
 
@@ -29,6 +35,11 @@ register_activation_hook( __FILE__, array( 'Wprus', 'activate' ) );
 register_deactivation_hook( __FILE__, array( 'Wprus', 'deactivate' ) );
 register_uninstall_hook( __FILE__, array( 'Wprus', 'uninstall' ) );
 
+/**
+ * Load the configured user synchronization actions and their dependencies.
+ *
+ * @return void No value is returned.
+ */
 function wprus_run() {
 	require_once ABSPATH . 'wp-includes/pluggable.php';
 	require_once ABSPATH . 'wp-admin/includes/plugin.php';
@@ -37,18 +48,33 @@ function wprus_run() {
 	require_once WPRUS_PLUGIN_PATH . 'inc/class-wprus-logger.php';
 	require_once WPRUS_PLUGIN_PATH . 'inc/class-wprus-settings.php';
 	require_once WPRUS_PLUGIN_PATH . 'inc/api/class-wprus-api-abstract.php';
+	require_once WPRUS_PLUGIN_PATH . 'inc/class-wprus-identity-creation-exception.php';
+	require_once WPRUS_PLUGIN_PATH . 'inc/api/class-wprus-api-identity.php';
+	require_once WPRUS_PLUGIN_PATH . 'inc/api/admin/class-wprus-api-admin.php';
 	require_once WPRUS_PLUGIN_PATH . 'inc/integration/class-wprus-integration.php';
 
 	do_action( 'wprus_init' );
 	Wprus_Integration::init();
 
-	$settings       = new Wprus_Settings( true );
-	$settings_class = get_class( $settings );
+	$enabled_api_endpoints = apply_filters(
+		'wprus_enabled_api_endpoints',
+		array(
+			'login',
+			'logout',
+			'create',
+			'update',
+			'delete',
+			'password',
+			'role',
+			'meta',
+		)
+	);
+	$settings              = new Wprus_Settings( $enabled_api_endpoints, true );
+	$settings_class        = get_class( $settings );
 
 	if ( $settings->validate() ) {
 		require_once WPRUS_PLUGIN_PATH . 'inc/class-wprus-crypto.php';
 		require_once WPRUS_PLUGIN_PATH . 'inc/class-wprus-nonce.php';
-		require_once WPRUS_PLUGIN_PATH . 'inc/class-wprus-import-export.php';
 
 		$encryption_settings = $settings_class::get_option( 'encryption' );
 
@@ -58,22 +84,16 @@ function wprus_run() {
 
 		do_action( 'wprus_loaded' );
 
-		$api                   = array();
-		$enabled_api_endpoints = apply_filters(
-			'wprus_enabled_api_endpoints',
-			array(
-				'login',
-				'logout',
-				'create',
-				'update',
-				'delete',
-				'password',
-				'role',
-				'meta',
-			)
-		);
+		$api             = array();
+		$api['identity'] = new Wprus_Api_Identity( 'identity', $settings, true );
+		$api['admin']    = new Wprus_Api_Admin( 'admin', $settings, true );
 
 		foreach ( $enabled_api_endpoints as $api_endpoint ) {
+
+			if ( in_array( $api_endpoint, array( 'identity', 'admin' ), true ) ) {
+				continue;
+			}
+
 			$api_endpoint_parts    = explode( '-', $api_endpoint );
 			$api_endpoint_parts    = array_map( 'ucfirst', $api_endpoint_parts );
 			$api_handler_classname = 'Wprus_Api_' . implode( '_', $api_endpoint_parts );
@@ -111,8 +131,7 @@ function wprus_run() {
 			$api_update->init_password_handler( $api['password'] );
 		}
 
-		$wprus_import_export = new Wprus_Import_Export( true );
-		$wprus               = new Wprus( $settings, true );
+		$wprus = new Wprus( $settings, true );
 
 		do_action( 'wprus_ready', $wprus, $api, $settings, $wprus_logger );
 	}

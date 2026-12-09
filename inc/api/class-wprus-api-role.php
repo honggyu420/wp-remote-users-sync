@@ -1,34 +1,75 @@
 <?php
+/**
+ * Apply role changes permitted by each receiving site.
+ *
+ * @package Wprus
+ */
 
 if ( ! defined( 'ABSPATH' ) ) {
-	exit; // Exit if accessed directly
+	exit; // Exit if accessed directly.
 }
 
+/** Handle role changes attached to Create and Update actions. */
 class Wprus_Api_Role extends Wprus_Api_Abstract {
 
+	/**
+	 * Local user receiving a role change.
+	 *
+	 * @var WP_User
+	 */
 	protected $user;
+	/**
+	 * Settings for the sending site.
+	 *
+	 * @var array
+	 */
 	protected $site;
+	/**
+	 * Role changes sent by a connected site.
+	 *
+	 * @var array
+	 */
 	protected $incoming_roles;
 
 	/*******************************************************************
 	 * Public methods
 	 *******************************************************************/
 
-	public function handle_notification_roles( $site, $user, $incoming_roles ) {
+	/**
+	 * Apply only role changes accepted by the receiving site.
+	 *
+	 * @param array   $site           Sending site settings.
+	 * @param WP_User $user           Local user to update.
+	 * @param array   $incoming_roles Roles requested by the sending site.
+	 * @param array   $error          Error information returned by reference.
+	 * @return bool Whether every requested role change was accepted.
+	 */
+	public function handle_notification_roles( $site, $user, $incoming_roles, &$error = array() ) {
+		$applied  = array();
+		$rejected = array();
 
 		if ( ! $user || ! $site || empty( $incoming_roles ) ) {
+			$error = array(
+				'code'    => 'role_not_allowed',
+				'status'  => 422,
+				'details' => array(
+					'applied_roles'  => $applied,
+					'rejected_roles' => $rejected,
+				),
+			);
 
-			return;
+			return false;
 		}
 
 		if ( $site['incoming_actions']['role'] ) {
+			$result               = true;
 			$wp_roles             = wp_roles();
 			$this->site           = $site;
 			$this->user           = $user;
 			$this->incoming_roles = $incoming_roles;
 
 			if ( $this->site['incoming_roles_merge'] ) {
-				$this->incoming_roles = $this->merge_roles( $this->incoming_roles, $this->user->roles );
+				$this->incoming_roles = $this->merge_roles();
 			}
 
 			if ( ! empty( $this->incoming_roles['set'] ) ) {
@@ -41,13 +82,17 @@ class Wprus_Api_Role extends Wprus_Api_Abstract {
 					)
 				) {
 					$this->user->set_role( $this->incoming_roles['set'] );
+					$applied[] = $this->incoming_roles['set'];
 				} else {
+					$result     = false;
+					$rejected[] = $this->incoming_roles['set'];
+
 					Wprus_Logger::log(
 						sprintf(
-							// translators: %1$s is the meta_key, %2$s is the username, %3$s is the caller
+							// translators: %1$s is the meta_key, %2$s is the username, %3$s is the caller.
 							__(
 								'Role action aborted - role %1$s for user "%2$s" from %3$s not accepted',
-								'wprus'
+								'wp-remote-users-sync'
 							),
 							$this->incoming_roles['set'],
 							$this->user->user_login,
@@ -71,13 +116,17 @@ class Wprus_Api_Role extends Wprus_Api_Abstract {
 						)
 					) {
 						$this->user->add_role( $role );
+						$applied[] = $role;
 					} else {
+						$result     = false;
+						$rejected[] = $role;
+
 						Wprus_Logger::log(
 							sprintf(
-								// translators: %1$s is the meta_key, %2$s is the username, %3$s is the caller
+								// translators: %1$s is the meta_key, %2$s is the username, %3$s is the caller.
 								__(
 									'Role action aborted - role %1$s for user "%2$s" from %3$s not accepted',
-									'wprus'
+									'wp-remote-users-sync'
 								),
 								$role,
 								$this->user->user_login,
@@ -89,19 +138,51 @@ class Wprus_Api_Role extends Wprus_Api_Abstract {
 					}
 				}
 			}
+
+			if ( ! $result ) {
+				$error = array(
+					'code'    => 'role_not_allowed',
+					'status'  => 422,
+					'details' => array(
+						'applied_roles'  => $applied,
+						'rejected_roles' => $rejected,
+					),
+				);
+			}
+
+			return $result;
 		} else {
+			$error = array(
+				'code'    => 'role_sync_disabled',
+				'status'  => 403,
+				'details' => array(
+					'applied_roles'  => array(),
+					'rejected_roles' => array_values( array_filter( array_merge( array( $incoming_roles['set'] ?? false ), (array) ( $incoming_roles['add'] ?? array() ) ) ) ),
+				),
+			);
+
 			Wprus_Logger::log(
 				sprintf(
-					// translators: %s is the url of the caller
-					__( 'Role action failed - incoming role action not enabled for %s', 'wprus' ),
-					$data['base_url']
+					// translators: %s is the url of the caller.
+					__( 'Role action failed - incoming role action not enabled for %s', 'wp-remote-users-sync' ),
+					$site['url']
 				),
 				'alert',
 				'db_log'
 			);
+
+			return false;
 		}
 	}
 
+	/**
+	 * Add permitted local roles to outgoing user fields.
+	 *
+	 * @param array   $data User fields to send.
+	 * @param array   $site Receiving site settings.
+	 * @param WP_User $user Local user.
+	 * @return array User fields with accepted roles.
+	 */
 	public function handle_notify_remote_data( $data, $site, $user ) {
 
 		if ( $site['outgoing_actions']['role'] ) {
@@ -127,6 +208,11 @@ class Wprus_Api_Role extends Wprus_Api_Abstract {
 	 * Protected methods
 	 *******************************************************************/
 
+	/**
+	 * Combine incoming roles with the user's existing roles.
+	 *
+	 * @return array Role to set and any additional roles to add.
+	 */
 	protected function merge_roles() {
 
 		if ( $this->incoming_roles['set'] ) {
@@ -146,7 +232,6 @@ class Wprus_Api_Role extends Wprus_Api_Abstract {
 		$has_editor           = in_array( 'editor', $roles, true );
 		$has_author           = in_array( 'author', $roles, true );
 		$has_contributor      = in_array( 'contributor', $roles, true );
-		$has_subscriber       = in_array( 'subscriber', $roles, true );
 
 		foreach ( $roles as $index => $role ) {
 
@@ -178,5 +263,4 @@ class Wprus_Api_Role extends Wprus_Api_Abstract {
 
 		return $this->incoming_roles;
 	}
-
 }

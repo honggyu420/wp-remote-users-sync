@@ -1,50 +1,74 @@
 <?php
+/**
+ * Send and receive user logout actions.
+ *
+ * @package Wprus
+ */
 
 if ( ! defined( 'ABSPATH' ) ) {
-	exit; // Exit if accessed directly
+	exit; // Exit if accessed directly.
 }
 
+/** Handle the Logout action for connected sites. */
 class Wprus_Api_Logout extends Wprus_Api_Abstract {
 
 	/*******************************************************************
 	 * Public methods
 	 *******************************************************************/
 
+	/**
+	 * Register the hooks that send local logouts.
+	 *
+	 * @return void No value is returned.
+	 */
 	public function init_notification_hooks() {
-		add_action( 'clear_auth_cookie', array( $this, 'notify_remote' ), PHP_INT_MAX, 0 );
+		add_action( 'clear_auth_cookie', array( $this, 'notify_remote' ), PHP_INT_MAX - 100, 0 );
+		add_action( 'wp_ajax_destroy-sessions', array( $this, 'notify_remote' ), PHP_INT_MIN + 100, 0 );
 	}
 
+	/**
+	 * State whether logout actions can run after the page loads.
+	 *
+	 * @return bool Always true for the Logout action.
+	 */
 	public function has_async_actions() {
 		return true;
 	}
 
+	/**
+	 * Receive a logout action allowed by this site's settings.
+	 *
+	 * @return bool Whether the logout succeeded.
+	 */
 	public function handle_notification() {
 		global $is_safari;
 
-		$result  = false;
-		$proceed = true;
-		$data    = $this->get_data_get();
+		$result = false;
+		$data   = $this->get_data();
 
 		if ( ! $this->validate( $data ) ) {
+			$this->set_response_error( 'invalid_logout_request', 400 );
 			Wprus_Logger::log(
-				__( 'Logout action failed - received invalid data.', 'wprus' ),
+				__( 'Logout action failed - received invalid data.', 'wp-remote-users-sync' ),
 				'alert',
 				'db_log'
 			);
 
-			$proceed = false;
+			return false;
 		}
 
 		$data = $this->sanitize( $data );
 		$site = $this->get_active_site_for_action( $this->endpoint, $data['base_url'] );
 
 		if (
-			$proceed &&
 			! get_current_user_id() &&
 			(
 				self::$browser_support_settings['force_login_logout_strict'] ||
 				$is_safari ||
-				1 === preg_match( '/iPhone|iPad/', $_SERVER['HTTP_USER_AGENT'] )
+				(
+					isset( $_SERVER['HTTP_USER_AGENT'] ) &&
+					1 === preg_match( '/iPhone|iPad/', sanitize_text_field( wp_unslash( $_SERVER['HTTP_USER_AGENT'] ) ) )
+				)
 			) &&
 			! self::$browser_support_settings['force_disable_login_logout_strict']
 		) {
@@ -56,16 +80,17 @@ class Wprus_Api_Logout extends Wprus_Api_Abstract {
 		}
 
 		if ( ! get_current_user_id() ) {
+			$this->set_response_error( 'already_logged_out', 409 );
 			Wprus_Logger::log(
-				__( 'Logout action failed - the user is already logged out.', 'wprus' ),
+				__( 'Logout action failed - the user is already logged out.', 'wp-remote-users-sync' ),
 				'warning',
 				'db_log'
 			);
 
-			$proceed = false;
+			return false;
 		}
 
-		if ( $site && $proceed ) {
+		if ( $site ) {
 			$user = get_user_by( 'login', $data['username'] );
 
 			if ( $user && get_current_user_id() === $user->ID ) {
@@ -75,7 +100,10 @@ class Wprus_Api_Logout extends Wprus_Api_Abstract {
 					(
 						self::$browser_support_settings['force_login_logout_strict'] ||
 						$is_safari ||
-						1 === preg_match( '/iPhone|iPad/', $_SERVER['HTTP_USER_AGENT'] )
+						(
+							isset( $_SERVER['HTTP_USER_AGENT'] ) &&
+							1 === preg_match( '/iPhone|iPad/', sanitize_text_field( wp_unslash( $_SERVER['HTTP_USER_AGENT'] ) ) )
+						)
 					) &&
 					! self::$browser_support_settings['force_disable_login_logout_strict']
 				) {
@@ -89,8 +117,8 @@ class Wprus_Api_Logout extends Wprus_Api_Abstract {
 				do_action( 'wp_logout', $user->ID );
 				Wprus_Logger::log(
 					sprintf(
-						// translators: %1$s is the username, %2$s is the caller
-						__( 'Logout action - successfully logged out user "%1$s" from %2$s.', 'wprus' ),
+						// translators: %1$s is the username, %2$s is the caller.
+						__( 'Logout action - successfully logged out user "%1$s" from %2$s.', 'wp-remote-users-sync' ),
 						$data['username'],
 						$site['url']
 					),
@@ -98,10 +126,11 @@ class Wprus_Api_Logout extends Wprus_Api_Abstract {
 					'db_log'
 				);
 			} elseif ( ! $user ) {
+				$this->set_response_error( 'user_not_found', 404 );
 				Wprus_Logger::log(
 					sprintf(
-						// translators: %1$s is the username, %2$s is the caller
-						__( 'Logout action aborted - user "%1$s" from %2$s does not exist locally.', 'wprus' ),
+						// translators: %1$s is the username, %2$s is the caller.
+						__( 'Logout action aborted - user "%1$s" from %2$s does not exist locally.', 'wp-remote-users-sync' ),
 						$data['username'],
 						$site['url']
 					),
@@ -109,10 +138,11 @@ class Wprus_Api_Logout extends Wprus_Api_Abstract {
 					'db_log'
 				);
 			} else {
+				$this->set_response_error( 'session_mismatch', 409 );
 				Wprus_Logger::log(
 					sprintf(
-						// translators: %1$s is the username, %2$s is the caller
-						__( 'Logout action aborted - user "%1$s" from %2$s was not logged in.', 'wprus' ),
+						// translators: %1$s is the username, %2$s is the caller.
+						__( 'Logout action aborted - user "%1$s" from %2$s was not logged in.', 'wp-remote-users-sync' ),
 						$data['username'],
 						$site['url']
 					),
@@ -121,10 +151,11 @@ class Wprus_Api_Logout extends Wprus_Api_Abstract {
 				);
 			}
 		} elseif ( ! $site ) {
+			$this->set_response_error( 'logout_not_allowed', 403 );
 			Wprus_Logger::log(
 				sprintf(
-					// translators: %s is the url of the caller
-					__( 'Logout action failed - incoming logout action not enabled for %s', 'wprus' ),
+					// translators: %s is the url of the caller.
+					__( 'Logout action failed - incoming logout action not enabled for %s', 'wp-remote-users-sync' ),
 					$data['base_url']
 				),
 				'alert',
@@ -135,36 +166,62 @@ class Wprus_Api_Logout extends Wprus_Api_Abstract {
 		return $result;
 	}
 
+	/**
+	 * Send a local logout to connected sites.
+	 *
+	 * @return void No value is returned.
+	 */
 	public function notify_remote() {
 
 		if ( ! is_user_logged_in() ) {
-
 			return;
 		}
 
-		$user  = wp_get_current_user();
+		$user = $this->get_user();
+
+		if ( ! $user ) {
+			return;
+		}
+
 		$sites = $this->settings->get_sites( $this->endpoint, 'outgoing' );
 
-		if ( ! empty( $sites ) ) {
+		if ( empty( $sites ) ) {
+			return;
+		}
 
-			Wprus_Logger::log(
-				sprintf(
-					// translators: %s is the username
-					__( 'Logout action - enqueueing asynchronous actions for username "%s"', 'wprus' ),
-					$user->user_login
-				),
-				'info',
-				'db_log'
+		$message = $this->use_async() ?
+			sprintf(
+				// translators: %s is the username.
+				__( 'Logout action - enqueueing asynchronous actions for username "%s"', 'wp-remote-users-sync' ),
+				$user->user_login
+			) :
+			sprintf(
+				// translators: %s is the username.
+				__( 'Logout action - immediately firing actions for username "%s"', 'wp-remote-users-sync' ),
+				$user->user_login
 			);
 
-			foreach ( $sites as $index => $site ) {
+		Wprus_Logger::log( $message, 'info', 'db_log' );
+
+		foreach ( $sites as $site ) {
+
+			if ( $this->use_async() ) {
 				$this->add_async_action(
 					$site['url'],
 					array(
 						'username' => $user->user_login,
 					)
 				);
+
+				continue;
 			}
+
+			$this->fire_action(
+				$site['url'],
+				array(
+					'username' => $user->user_login,
+				)
+			);
 		}
 	}
 
@@ -172,12 +229,46 @@ class Wprus_Api_Logout extends Wprus_Api_Abstract {
 	 * Protected methods
 	 *******************************************************************/
 
-	protected function validate( $data ) {
-		$valid =
-			parent::validate( $data ) &&
-			username_exists( $data['username'] );
-
-		return $valid;
+	/**
+	 * Check whether the logout began by clearing a login cookie.
+	 *
+	 * @return bool Whether to send the logout after the page loads.
+	 */
+	protected function use_async() {
+		return doing_action( 'clear_auth_cookie' );
 	}
 
+	/**
+	 * Find the user whose sessions are being destroyed.
+	 *
+	 * @return WP_User|false User allowed to log out, or false.
+	 */
+	protected function get_user() {
+
+		if ( doing_action( 'wp_ajax_destroy-sessions' ) ) {
+			$user_id = filter_input( INPUT_POST, 'user_id', FILTER_VALIDATE_INT );
+			$user    = $user_id ? get_userdata( $user_id ) : false;
+
+			if ( $user ) {
+
+				if ( ! current_user_can( 'edit_user', $user->ID ) ) {
+					$user = false;
+				} elseif ( ! wp_verify_nonce( (string) filter_input( INPUT_POST, 'nonce', FILTER_UNSAFE_RAW ), 'update-user_' . $user->ID ) ) {
+					$user = false;
+				}
+			}
+
+			if ( ! $user ) {
+				Wprus_Logger::log(
+					__( 'Logout action failed - user not found, WPRUS connected sites were not notified for logout action.', 'wp-remote-users-sync' ),
+					'warning',
+					'db_log'
+				);
+			}
+
+			return $user;
+		}
+
+		return wp_get_current_user();
+	}
 }

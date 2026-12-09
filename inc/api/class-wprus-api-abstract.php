@@ -1,10 +1,16 @@
 <?php
+/**
+ * Shared request handling for the plugin's remote user actions.
+ *
+ * @package Wprus
+ */
 
 if ( ! defined( 'ABSPATH' ) ) {
-	exit; // Exit if accessed directly
+	exit; // Exit if accessed directly.
 }
 
-class Wprus_Api_Abstract {
+/** Provide the transport and authorization used by remote action handlers. */
+abstract class Wprus_Api_Abstract {
 	const TOKEN_EXPIRY_BUFFER = MINUTE_IN_SECONDS / 2;
 
 	/**
@@ -63,6 +69,24 @@ class Wprus_Api_Abstract {
 	 */
 	protected $data;
 	/**
+	 * Fields decoded from a server-to-server JSON request.
+	 *
+	 * @var array
+	 */
+	protected $request_body = array();
+	/**
+	 * HTTP status to use when an action returns false.
+	 *
+	 * @var int
+	 */
+	protected $response_status = 422;
+	/**
+	 * Error returned when an action fails.
+	 *
+	 * @var array
+	 */
+	protected $response_error = array();
+	/**
 	 * The user ID used to save and fire async actions.
 	 *
 	 * @var int
@@ -87,6 +111,12 @@ class Wprus_Api_Abstract {
 	 */
 	protected $role_handler;
 	/**
+	 * The password handler object.
+	 *
+	 * @var Wprus_Api_Password|mixed
+	 */
+	protected $password_handler;
+	/**
 	 * Whether the current action is authorized
 	 *
 	 * @var bool
@@ -96,9 +126,9 @@ class Wprus_Api_Abstract {
 	/**
 	 * Constructor
 	 *
-	 * @param string $endpoint The endpoint key of the current instance.
+	 * @param string               $endpoint The endpoint key of the current instance.
 	 * @param Wprus_Settings|mixed $settings The settings object.
-	 * @param bool $init_hooks Whether to add WordPress action and filter hooks on object creation ; default `false`.
+	 * @param bool                 $init_hooks Whether to add WordPress action and filter hooks on object creation ; default `false`.
 	 */
 	public function __construct( $endpoint, $settings, $init_hooks = false ) {
 		$this->endpoint            = $endpoint;
@@ -112,24 +142,18 @@ class Wprus_Api_Abstract {
 		if ( $init_hooks ) {
 
 			if ( $this->doing_remote_action ) {
-				add_action( 'init', array( $this, 'init_remote_hooks_authorization' ), PHP_INT_MIN - 10, 0 );
-				add_action( 'init', array( $this, 'init_remote_hooks' ), PHP_INT_MIN - 10, 0 );
+				add_action( 'init', array( $this, 'init_remote_hooks_authorization' ), PHP_INT_MIN + 100, 0 );
+				add_action( 'init', array( $this, 'init_remote_hooks' ), PHP_INT_MIN + 100, 0 );
 			} else {
-				add_action( 'init', array( $this, 'init_local_hooks' ), PHP_INT_MIN - 10, 0 );
-				add_action(
-					'wp_ajax_wprus_' . $endpoint . '_notify_ping_remote',
-					array( $this, 'notify_ping_remote' ),
-					10,
-					0
-				);
+				add_action( 'init', array( $this, 'init_local_hooks' ), PHP_INT_MIN + 100, 0 );
 
 				if ( $this->has_async_actions() ) {
 
 					if ( ! has_action( 'init', array( $this, 'set_pending_async_actions_user_id' ) ) ) {
-						add_action( 'init', array( $this, 'set_pending_async_actions_user_id' ), PHP_INT_MIN - 10, 0 );
+						add_action( 'init', array( $this, 'set_pending_async_actions_user_id' ), PHP_INT_MIN + 100, 0 );
 					}
 
-					add_action( 'init', array( $this, 'init_async_hooks' ), PHP_INT_MIN - 10, 0 );
+					add_action( 'init', array( $this, 'init_async_hooks' ), PHP_INT_MIN + 100, 0 );
 				}
 			}
 
@@ -147,14 +171,16 @@ class Wprus_Api_Abstract {
 	 * @return bool whether the current request comes from a remote site
 	 */
 	public static function is_doing_remote_action() {
-		return strpos( $_SERVER['REQUEST_URI'], '/wprus/' ) !== false;
+		$request_uri = isset( $_SERVER['REQUEST_URI'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ) ) : '';
+
+		return strpos( $request_uri, '/wprus/' ) !== false;
 	}
 
 	/**
 	 * Encrypt data to be sent to remote sites
 	 *
 	 * @param mixed $data The data to encrypt.
-	 * @return string the encrypted bundle
+	 * @return string|false Encrypted bundle, or false on failure.
 	 */
 	public function encrypt_data( $data ) {
 		$bundle = Wprus_Crypto::encrypt(
@@ -189,7 +215,7 @@ class Wprus_Api_Abstract {
 		if ( $payload ) {
 			$data = json_decode( $payload, true );
 		} else {
-			Wprus_Logger::log( __( 'Could not decrypt data: invalid bundle.', 'wprus' ) );
+			Wprus_Logger::log( __( 'Could not decrypt data: invalid bundle.', 'wp-remote-users-sync' ) );
 		}
 
 		return $data;
@@ -198,6 +224,7 @@ class Wprus_Api_Abstract {
 	/**
 	 * Initialise the current API endpoint with its configuration
 	 *
+	 * @return void No value is returned.
 	 */
 	public function init() {
 		self::$settings_class = get_class( $this->settings );
@@ -214,9 +241,10 @@ class Wprus_Api_Abstract {
 			$ip_whitelist = self::$settings_class::get_option( 'ip_whitelist' );
 
 			if ( ! empty( $ip_whitelist ) ) {
-				$ip_whitelist = array_filter( array_map( 'trim', explode( "\n", $ip_whitelist ) ) );
+				$ip_whitelist       = array_filter( array_map( 'trim', explode( "\n", $ip_whitelist ) ) );
 				self::$ip_whitelist = array_map(
 					function ( $ip ) {
+
 						return preg_match( '/\//', $ip ) ? $ip : $ip . '/32';
 					},
 					$ip_whitelist
@@ -228,57 +256,72 @@ class Wprus_Api_Abstract {
 	}
 
 	/**
+	 * Handle notifications from remote websites when an action is triggered
+	 *
+	 * @return null No action in the base implementation.
+	 */
+	public function handle_notification() {
+		return null;
+	}
+
+	/**
+	 * Initialize the hooks to trigger when the action is triggered
+	 *
+	 * @return void No value is returned.
+	 */
+	public function init_notification_hooks() { }
+
+	/**
 	 * Handle request for security tokens and reply with JSON data
 	 *
+	 * @return void No value is returned.
 	 */
 	public function handle_token_request() {
-		$data       = $this->get_data_post();
-		$token_info = false;
+		$data          = $this->get_data_post();
+		$token_info    = false;
+		$valid_request = is_array( $data ) && isset( $data['method'] );
 
-		if ( $data && isset( $data['method'] ) ) {
+		if ( $valid_request ) {
 			$token_info = Wprus_Nonce::create_nonce( true );
 		}
 
 		if ( $token_info ) {
-			$action_label = isset( $data['action'] ) ? $data['action'] : __( 'Token', 'wprus' );
+			$action_label   = isset( $data['action'] ) ? $data['action'] : __( 'Token', 'wp-remote-users-sync' );
+			$settings_class = self::$settings_class;
+			$class_vars     = get_class_vars( $settings_class );
 
-			if ( isset( self::$settings_class::$actions[ $action_label ] ) ) {
-				$action_label = self::$settings_class::$actions[ $action_label ];
+			if ( isset( $class_vars['actions'][ $action_label ] ) ) {
+				$action_label = $class_vars['actions'][ $action_label ];
 			}
 
 			Wprus_Logger::log(
-				// translators: %1$s is the remote site ; %2$s is the action
-				sprintf( __( 'Token created: site %1$s - action "%2$s"', 'wprus' ), $data['base_url'], $action_label ),
+				// translators: %1$s is the remote site ; %2$s is the action.
+				sprintf( __( 'Token created: site %1$s - action "%2$s"', 'wp-remote-users-sync' ), $data['base_url'], $action_label ),
 				'info',
 				'db_log'
 			);
 			wp_send_json( $token_info );
 		}
 
-		Wprus_Logger::log( __( 'Failed to create token - invalid payload', 'wprus' ), 'alert', 'db_log' );
+		Wprus_Logger::log( __( 'Failed to create token - invalid payload', 'wp-remote-users-sync' ), 'alert', 'db_log' );
 
-		exit();
+		wp_send_json_error( array( 'code' => $valid_request ? 'token_creation_failed' : 'invalid_token_request' ), $valid_request ? 500 : 400 );
 	}
 
 	/**
 	 * Inititialise WordPress action hooks to process remote sites requests
 	 *
+	 * @return void No value is returned.
 	 */
 	public function init_remote_hooks() {
-		$data = $this->get_data();
-
-		if ( isset( $data['ping'] ) ) {
-			add_action( 'wprus_api_' . $this->endpoint, array( $this, 'handle_ping_notification' ), 10, 0 );
-		} else {
-			add_action( 'wprus_api_' . $this->endpoint, array( $this, 'handle_request' ), 10, 0 );
-		}
-
+		add_action( 'wprus_api_' . $this->endpoint, array( $this, 'handle_request' ), 10, 0 );
 		add_action( 'wprus_api_token', array( $this, 'handle_token_request' ), 10, 0 );
 	}
 
 	/**
 	 * Inititialise WordPress action hooks to authorise remote sites requests
 	 *
+	 * @return void No value is returned.
 	 */
 	public function init_remote_hooks_authorization() {
 		add_action( 'wprus_api_' . $this->endpoint, array( $this, 'authorize_notification' ), 5, 0 );
@@ -287,6 +330,8 @@ class Wprus_Api_Abstract {
 	/**
 	 * Inititialise the endpoint's role handler object
 	 *
+	 * @param Wprus_Api_Role $role_api Handler for incoming role changes.
+	 * @return void No value is returned.
 	 */
 	public function init_role_handler( $role_api ) {
 		$this->role_handler = $role_api;
@@ -295,6 +340,8 @@ class Wprus_Api_Abstract {
 	/**
 	 * Inititialise the endpoint's password handler object
 	 *
+	 * @param Wprus_Api_Password $password_api Handler for incoming passwords.
+	 * @return void No value is returned.
 	 */
 	public function init_password_handler( $password_api ) {
 		$this->password_handler = $password_api;
@@ -303,40 +350,84 @@ class Wprus_Api_Abstract {
 	/**
 	 * Process a remote site request
 	 *
+	 * @return void No value is returned.
 	 */
 	public function handle_request() {
-		$data = $this->get_data();
+		$this->response_status = 422;
+		$this->response_error  = array();
+		$data                  = $this->get_data();
+		$is_remote_post        = $this->doing_remote_action && 'post' === $this->method;
 
-		if ( method_exists( $this, 'handle_notification' ) ) {
+		if (
+			! in_array( $this->endpoint, array( 'identity', 'admin' ), true ) &&
+			( ! isset( $this->data[ $this->method ] ) || ! is_array( $this->data[ $this->method ] ) || ! $this->data[ $this->method ] )
+		) {
+
+			if ( $is_remote_post ) {
+				$this->set_response_error( 'invalid_' . $this->endpoint . '_request', 400 );
+				$this->send_response( false, 400 );
+			} else {
+				status_header( 400 );
+			}
+		} elseif (
+			! in_array( $this->endpoint, array( 'identity', 'admin' ), true ) &&
+			! Wprus_Api_Identity::verify_incoming_identity( $data, $this->endpoint )
+		) {
+			Wprus_Logger::log(
+				sprintf( 'Incoming %s action rejected: user identity mismatch.', $this->endpoint ),
+				'alert',
+				'db_log'
+			);
+
+			if ( $is_remote_post ) {
+				$this->set_response_error( 'identity_mismatch', 409 );
+				$this->send_response( false, 409 );
+			} else {
+				status_header( 409 );
+			}
+		} elseif ( method_exists( $this, 'handle_notification' ) ) {
 			do_action( 'wprus_before_handle_action_notification', $this->endpoint, $data );
+			Wprus_Api_Identity::set_handling_incoming( true );
 
-			$result = $this->handle_notification();
+			try {
+				$result = $this->handle_notification();
+			} finally {
+				Wprus_Api_Identity::set_handling_incoming( false );
+			}
 
 			do_action( 'wprus_after_handle_action_notification', $this->endpoint, $data, $result );
 
 			if ( $this->needs_redirect() ) {
 				$url = isset( $data['callback_url'] ) ? $data['callback_url'] : home_url();
 
-				wp_redirect( $url, 303 );
+				wp_redirect( $url, 303 ); // phpcs:ignore WordPress.Security.SafeRedirect.wp_redirect_wp_redirect
 
 				exit();
 			}
-		}
 
-		add_filter( 'wprus_api_needs_redirect', array( $this, 'needs_redirect' ), 10, 0 );
+			add_filter( 'wprus_api_needs_redirect', array( $this, 'needs_redirect' ), 10, 0 );
+
+			if ( $is_remote_post ) {
+				$this->send_response( $result );
+			} elseif ( $this->doing_remote_action ) {
+				status_header( $this->get_response_status( $result ) );
+			}
+		}
 	}
 
 	/**
 	 * Authorise or deny a remote site request
 	 *
+	 * @return void No value is returned.
 	 */
 	public function authorize_notification() {
-		$token_filter         = FILTER_SANITIZE_STRING;
-		$token                = filter_input( INPUT_GET, 'token', $token_filter );
-		$token                = ( ! $token ) ? filter_input( INPUT_POST, 'token', $token_filter ) : $token;
+		$token_filter         = FILTER_UNSAFE_RAW;
+		$token                = 'post' === $this->method ? ( $this->request_body['token'] ?? null ) : filter_input( INPUT_GET, 'token', $token_filter );
 		$is_authorized_remote = false;
+		$error_code           = 'method_not_allowed';
 		$origin               = false;
 		$remote_data          = $this->get_data();
+		$remote_addr          = isset( $_SERVER['REMOTE_ADDR'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) ) : '';
 
 		if ( isset( $remote_data['base_url'] ) ) {
 			$origin = $remote_data['base_url'];
@@ -346,8 +437,9 @@ class Wprus_Api_Abstract {
 			Wprus_Nonce::init( true, false, self::$encryption_settings['token_expiry'] );
 		}
 
-		if ( ! Wprus_Nonce::validate_nonce( $token ) ) {
-			$message = __( 'Unauthorized access (invalid token)', 'wprus' );
+		if ( ! is_string( $token ) || ! Wprus_Nonce::validate_nonce( $token ) ) {
+			$error_code = 'invalid_token';
+			$message    = __( 'Unauthorized access (invalid token)', 'wp-remote-users-sync' );
 		} else {
 
 			if ( 'get' === $this->method ) {
@@ -355,9 +447,12 @@ class Wprus_Api_Abstract {
 			} elseif ( 'post' === $this->method ) {
 
 				if ( self::$ip_whitelist ) {
+
 					foreach ( self::$ip_whitelist as $range ) {
-						if ( $this->cidr_match( $_SERVER['REMOTE_ADDR'], $range ) ) {
+
+						if ( $this->cidr_match( $remote_addr, $range ) ) {
 							$is_authorized_remote = true;
+
 							break;
 						}
 					}
@@ -370,17 +465,19 @@ class Wprus_Api_Abstract {
 				'wprus_is_authorized_remote',
 				$is_authorized_remote,
 				$this->method,
-				$_SERVER['REMOTE_ADDR'],
+				$remote_addr,
 				self::$ip_whitelist
 			);
 
 			if ( $is_authorized_remote ) {
-				$message = __( 'Access granted', 'wprus' );
+				$message = __( 'Access granted', 'wp-remote-users-sync' );
 			} elseif ( 'post' === $this->method && self::$ip_whitelist ) {
-				// translators: %s is the remote IP address
-				$message = sprintf( __( 'Unauthorized access (invalid remote IP address %s)', 'wprus' ), $_SERVER['REMOTE_ADDR'] );
+				$error_code = 'ip_not_allowed';
+				// translators: %s is the remote IP address.
+				$message = sprintf( __( 'Unauthorized access (invalid remote IP address %s)', 'wp-remote-users-sync' ), $remote_addr );
 			} else {
-				$message = __( 'Unauthorized access (invalid method)', 'wprus' );
+				$error_code = 'method_not_allowed';
+				$message    = __( 'Unauthorized access (invalid method)', 'wp-remote-users-sync' );
 			}
 		}
 
@@ -397,17 +494,20 @@ class Wprus_Api_Abstract {
 		if ( ! $is_authorized_remote ) {
 			do_action( 'wprus_unauthorized_access', $this->endpoint, $remote_data, $token, $this );
 
-			if ( isset( $remote_data['ping'] ) ) {
-				$message = __( 'The remote website encountered the following error: ', 'wprus' ) . $message;
-
-				wp_send_json_error( $message );
+			if ( 'post' === $this->method ) {
+				wp_send_json_error(
+					array(
+						'code'    => $error_code,
+						'message' => __( 'The remote website encountered the following error: ', 'wp-remote-users-sync' ) . $message,
+					),
+					403
+				);
 			} elseif ( $this->needs_redirect() ) {
-				$url = isset( $remote_data['callback_url'] ) ? $remote_data['callback_url'] : home_url();
-
-				wp_redirect( $url, 303 );
+				wp_redirect( isset( $remote_data['callback_url'] ) ? $remote_data['callback_url'] : home_url(), 303 ); // phpcs:ignore WordPress.Security.SafeRedirect.wp_redirect_wp_redirect
 
 				exit();
 			} else {
+				status_header( 403 );
 
 				exit();
 			}
@@ -419,20 +519,18 @@ class Wprus_Api_Abstract {
 	/**
 	 * Inititialise WordPress action hooks to send requests to remote sites
 	 *
+	 * @return void No value is returned.
 	 */
 	public function init_local_hooks() {
 		$init_notification_hooks = apply_filters( 'wprus_init_notification_hooks', true );
 
 		if ( ! $init_notification_hooks ) {
-
 			return;
 		}
 
 		if ( method_exists( $this, 'init_notification_hooks' ) ) {
 			do_action( 'wprus_before_init_notification_hooks', $this->endpoint, $this );
-
 			$this->init_notification_hooks();
-
 			do_action( 'wprus_after_init_notification_hooks', $this->endpoint, $this );
 		}
 	}
@@ -440,21 +538,22 @@ class Wprus_Api_Abstract {
 	/**
 	 * Inititialise WordPress action hooks used to process redirected async actions
 	 *
+	 * @return void No value is returned.
 	 */
 	public function init_async_redirect_hooks() {
 
 		if ( ! $this->is_silent_async_action_redirect() ) {
 
 			if ( ! has_action( 'wp_head', array( $this, 'fire_async_actions' ) ) ) {
-				add_action( 'wp_head', array( $this, 'fire_async_actions' ), PHP_INT_MIN - 10, 0 );
+				add_action( 'wp_head', array( $this, 'fire_async_actions' ), PHP_INT_MIN + 100, 0 );
 			}
 
 			if ( ! has_action( 'admin_head', array( $this, 'fire_async_actions' ) ) ) {
-				add_action( 'admin_head', array( $this, 'fire_async_actions' ), PHP_INT_MIN - 10, 0 );
+				add_action( 'admin_head', array( $this, 'fire_async_actions' ), PHP_INT_MIN + 100, 0 );
 			}
 
 			if ( ! has_action( 'login_head', array( $this, 'fire_async_actions' ) ) ) {
-				add_action( 'login_head', array( $this, 'fire_async_actions' ), PHP_INT_MIN - 10, 0 );
+				add_action( 'login_head', array( $this, 'fire_async_actions' ), PHP_INT_MIN + 100, 0 );
 			}
 		} else {
 			$this->init_silent_async_redirect_hooks();
@@ -464,6 +563,7 @@ class Wprus_Api_Abstract {
 	/**
 	 * Inititialise WordPress action hooks used to process async actions
 	 *
+	 * @return void No value is returned.
 	 */
 	public function init_async_hooks() {
 		$init_notification_hooks = apply_filters( 'wprus_init_notification_hooks', true );
@@ -476,15 +576,15 @@ class Wprus_Api_Abstract {
 		if ( ! $this->needs_redirect() ) {
 
 			if ( ! has_action( 'wp_footer', array( $this, 'fire_async_actions' ) ) ) {
-				add_action( 'wp_footer', array( $this, 'fire_async_actions' ), PHP_INT_MIN - 10, 0 );
+				add_action( 'wp_footer', array( $this, 'fire_async_actions' ), PHP_INT_MIN + 100, 0 );
 			}
 
 			if ( ! has_action( 'admin_footer', array( $this, 'fire_async_actions' ) ) ) {
-				add_action( 'admin_footer', array( $this, 'fire_async_actions' ), PHP_INT_MIN - 10, 0 );
+				add_action( 'admin_footer', array( $this, 'fire_async_actions' ), PHP_INT_MIN + 100, 0 );
 			}
 
 			if ( ! has_action( 'login_footer', array( $this, 'fire_async_actions' ) ) ) {
-				add_action( 'login_footer', array( $this, 'fire_async_actions' ), PHP_INT_MIN - 10, 0 );
+				add_action( 'login_footer', array( $this, 'fire_async_actions' ), PHP_INT_MIN + 100, 0 );
 			}
 		} else {
 			$this->init_async_redirect_hooks();
@@ -498,6 +598,7 @@ class Wprus_Api_Abstract {
 	/**
 	 * Inititialise WordPress action hooks used to process silent redirected async actions
 	 *
+	 * @return void No value is returned.
 	 */
 	public function init_silent_async_redirect_hooks() {}
 
@@ -531,236 +632,59 @@ class Wprus_Api_Abstract {
 	/**
 	 * Inititialise data received from remote sites
 	 *
+	 * @return void No value is returned.
 	 */
 	public function init_data() {
-		$data_get     = filter_input( INPUT_GET, 'wprusdata', FILTER_SANITIZE_STRING );
-		$data_post    = filter_input( INPUT_POST, 'wprusdata', FILTER_SANITIZE_STRING );
-		$this->method = ( $data_post ) ? 'post' : 'get';
-		$this->data   = array(
-			'get'  => ( $data_get ) ? $this->decrypt_data( $data_get ) : null,
-			'post' => ( $data_post ) ? $this->decrypt_data( $data_post ) : null,
+		$data_get           = filter_input( INPUT_GET, 'wprusdata', FILTER_UNSAFE_RAW );
+		$request_method     = isset( $_SERVER['REQUEST_METHOD'] ) ? sanitize_key( wp_unslash( $_SERVER['REQUEST_METHOD'] ) ) : '';
+		$content_type       = isset( $_SERVER['CONTENT_TYPE'] ) ? sanitize_text_field( wp_unslash( $_SERVER['CONTENT_TYPE'] ) ) : '';
+		$this->request_body = array();
+		$this->method       = 'post' === strtolower( $request_method ) ? 'post' : 'get';
+		$is_json            = 'post' === $this->method && false !== stripos( $content_type, 'application/json' );
+
+		if ( $is_json ) {
+			$decoded = json_decode( file_get_contents( 'php://input' ), true ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Read the incoming HTTP request.
+
+			if ( is_array( $decoded ) ) {
+				$this->request_body = $decoded;
+			}
+		}
+
+		$data_post  = $this->request_body['wprusdata'] ?? null;
+		$this->data = array(
+			'get'  => is_string( $data_get ) && $data_get ? $this->decrypt_data( $data_get ) : null,
+			'post' => is_string( $data_post ) && $data_post ? $this->decrypt_data( $data_post ) : null,
 		);
 	}
 
 	/**
 	 * Add endpoint entries to a list of endpoints
 	 *
-	 * @param array $endpoints The list of endpoints
+	 * @param array $endpoints The list of endpoints.
 	 * @return array The list of endpoints
 	 */
 	public function add_action_endpoints( $endpoints ) {
-		$endpoints = array_merge(
-			$endpoints,
-			$this->get_endpoints()
-		);
-
-		return $endpoints;
+		return array_merge( $endpoints, $this->get_endpoints() );
 	}
 
 	/**
 	 * Get the site information where the specified endpoint is active for the specify direction
 	 *
-	 * @param string $endpoint The endpoints key
-	 * @param string $site_url The URL of the site ; `false` will use the URL of the local site
-	 * @param string $direction The direction for which the endpoint is active - 'incoming' or 'outgoing' ; 'incoming by default'
+	 * @param string $endpoint The endpoints key.
+	 * @param string $site_url The URL of the site ; `false` will use the URL of the local site.
+	 * @param string $direction The direction for which the endpoint is active - 'incoming' or 'outgoing' ; 'incoming by default'.
 	 * @return array|bool The site information ; `false` if no corresponding site information
 	 */
 	public function get_active_site_for_action( $endpoint, $site_url = false, $direction = 'incoming' ) {
 		$site_url = ( $site_url ) ? $site_url : get_option( 'home' );
-		$site     = $this->settings->get_site( $site_url, $endpoint, $direction );
 
-		return $site;
-	}
-
-	/**
-	 * Handle requests for test pings and reply with JSON data
-	 *
-	 */
-	public function handle_ping_notification() {
-		$data = $this->get_data_post();
-
-		if ( empty( $data ) ) {
-			Wprus_Logger::log( __( 'A ping was received but the initiator did not use matching encryption and signature action keys', 'wprus' ), 'info', 'db_log' );
-			wp_send_json_error( __( 'Mismatch Encryption settings - please make sure the action keys are correctly configured on both sites.', 'wprus' ) );
-		}
-
-		if (
-			empty( $data['base_url'] ) ||
-			empty( $data['direction'] ) ||
-			(
-				'incoming' !== $data['direction'] &&
-				'outgoing' !== $data['direction']
-			)
-		) {
-			Wprus_Logger::log( __( 'A ping was received but the initiator did not send the proper data.', 'wprus' ), 'info', 'db_log' );
-			wp_send_json_error( __( 'Malformed data - the test request was received but the data could not be extracted.', 'wprus' ) );
-		}
-
-		$site            = $this->get_active_site_for_action( $this->endpoint, $data['base_url'], $data['direction'] );
-		$action_label    = $this->endpoint;
-		$direction_label = ( 'incoming' === $data['direction'] ) ? __( 'incoming', 'wprus' ) : __( 'outgoing', 'wprus' );
-		$remote_addr     = $_SERVER['REMOTE_ADDR'];
-
-		if ( isset( self::$settings_class::$actions[ $action_label ] ) ) {
-			$action_label = self::$settings_class::$actions[ $action_label ];
-		}
-
-		if ( $site ) {
-			do_action( 'wprus_ping_success', $this->endpoint, $data, $remote_addr );
-
-			// translators: %1$s is the sync action name, %2$s is the remote site URL, %3$s is the remote IP, %4$s is the direction
-			$message = __( 'Ping received for activated action "%1$s" from %2$s with remote IP %3$s (%4$s)', 'wprus' );
-
-			Wprus_Logger::log(
-				sprintf(
-					$message,
-					$action_label,
-					$data['base_url'],
-					$remote_addr,
-					$direction_label
-				),
-				'success',
-				'db_log'
-			);
-
-			// translators: %1$s is the sync action name, %2$s is the current site URL, %3$s is the remote IP, %4$s is the direction
-			$message = __( 'Ping success for action "%1$s" from %2$s with remote IP %3$s (%4$s)', 'wprus' );
-
-			wp_send_json_success(
-				sprintf(
-					$message,
-					$action_label,
-					get_option( 'home' ),
-					$remote_addr,
-					$direction_label
-				)
-			);
-		}
-
-		do_action( 'wprus_ping_failure', $this->endpoint, $data, $remote_addr );
-
-		// translators: %1$s is the sync action name, %2$s is the remote site URL, %3$s is the remote IP, %4$s is the direction
-		$message = __( 'Ping received for deactivated action "%1$s" from %2$s with remote IP %3$s (%4$s)', 'wprus' );
-
-		Wprus_Logger::log(
-			sprintf(
-				$message,
-				$action_label,
-				$data['base_url'],
-				$remote_addr,
-				$direction_label
-			),
-			'warning',
-			'db_log'
-		);
-
-		// translators: %1$s is the sync action name, %2$s is the current site URL, %3$s is the remote IP, %4$s is the direction
-		$message = __( '"%1$s" action is not activated on %2$s with remote IP %3$s (%4$s).', 'wprus' );
-		$message = sprintf(
-			$message,
-			$action_label,
-			get_option( 'home' ),
-			$remote_addr,
-			$direction_label
-		);
-
-		wp_send_json_error( $message );
-	}
-
-	/**
-	 * Send a test ping request to a remote website and send the response to the user interface
-	 *
-	 */
-	public function notify_ping_remote() {
-		$url          = filter_input( INPUT_POST, 'site_url', FILTER_VALIDATE_URL );
-		$direction    = filter_input( INPUT_POST, 'direction', FILTER_SANITIZE_STRING );
-		$data         = filter_input( INPUT_POST, 'data', FILTER_SANITIZE_STRING, FILTER_REQUIRE_ARRAY );
-		$success      = false;
-		$payload      = false;
-		$default_data = array(
-			'ping'      => 1,
-			'direction' => ( 'incoming' === $direction ) ? 'outgoing' : 'incoming',
-		);
-
-		if ( $data ) {
-			$data = array_merge( $default_data, $data );
-		} else {
-			$data = $default_data;
-		}
-
-		$response = $this->fire_action(
-			$url,
-			$data,
-			true,
-			5
-		);
-
-		do_action( 'wprus_ping_fired', $this->endpoint, $data, $response );
-
-		if ( 200 === absint( $response['response_code'] ) ) {
-			$data = json_decode( $response['body'], true );
-
-			if ( JSON_ERROR_NONE !== json_last_error() ) {
-				$payload  = __( 'Error contacting the remote site: ', 'wprus' );
-				$payload .= __( 'Payload error - ' ) . json_last_error_msg();
-			} else {
-
-				if ( $data['success'] ) {
-					$success = true;
-				}
-
-				$payload = $data['data'];
-			}
-		}
-
-		if ( ! $success && ! $payload ) {
-			$payload = __( 'Error contacting the remote site: ', 'wprus' );
-
-			if (
-				! empty( $response['response_code'] ) &&
-				200 !== $response['response_code'] &&
-				! empty( $response['response_message'] )
-			) {
-				$payload .= $response['response_code'] . ' - ' . $response['response_message'];
-			} else {
-				// translators: %s is the error code
-				$payload .= ( ! empty( $response['response_code'] ) ) ? sprintf( __( ' - code: %s - ', 'wprus' ), $response['response_code'] ) : '';
-				$payload .= __( 'an undefined error occured. Please make sure the address is correct and try again.', 'wprus' );
-				$payload .= "\n";
-				$payload .= __( 'On the remote site, please make sure the plugin is activated and that the permalinks are up to date by visiting the permalinks settings page.', 'wprus' );
-			}
-
-			if ( 404 === absint( $response['response_code'] ) ) {
-				$payload .= "\n";
-				$payload .= __( 'On the remote site, please make sure the permalinks are not using the "Plain" option.', 'wprus' );
-			}
-		}
-
-		$log_type = ( $success ) ? 'success' : 'alert';
-
-		Wprus_Logger::log( $payload, $log_type, 'db_log' );
-
-		if ( ! $success ) {
-			Wprus_Logger::log(
-				array(
-					'message' => 'Response data received from the remote site: ',
-					$response,
-				),
-				'info',
-				'db_log'
-			);
-		}
-
-		if ( $success ) {
-			wp_send_json_success( $payload );
-		}
-
-		wp_send_json_error( $payload );
+		return $this->settings->get_site( $site_url, $endpoint, $direction );
 	}
 
 	/**
 	 * Persist the user ID used to save and fire async actions.
 	 *
+	 * @return void No value is returned.
 	 */
 	public function set_pending_async_actions_user_id() {
 
@@ -769,7 +693,7 @@ class Wprus_Api_Abstract {
 
 			$this->setcookie(
 				'wprus_user_pending_async_actions',
-				$this->encrypt_data( get_current_user_id() )
+				bin2hex( $this->encrypt_data( get_current_user_id() ) )
 			);
 		}
 	}
@@ -777,8 +701,12 @@ class Wprus_Api_Abstract {
 	/**
 	 * Add async action to the list of async actions to add to the footer
 	 *
+	 * @param string $url  Remote site URL.
+	 * @param array  $data Action data to send.
+	 * @return void No value is returned.
 	 */
 	public function add_async_action( $url, $data ) {
+		$data             = Wprus_Api_Identity::attach_source_identity( $data, $this->endpoint );
 		$data['base_url'] = get_option( 'home' );
 		$data['url']      = $url;
 
@@ -788,6 +716,7 @@ class Wprus_Api_Abstract {
 	/**
 	 * Persist the list of async actions to add to the footer
 	 *
+	 * @return void No value is returned.
 	 */
 	public function save_async_actions() {
 
@@ -803,12 +732,12 @@ class Wprus_Api_Abstract {
 	/**
 	 * Fire the async actions
 	 *
+	 * @return void No value is returned.
 	 */
 	public function fire_async_actions() {
 		$location_headers = preg_grep( '/^Location:/i', headers_list() );
 
 		if ( ! empty( $location_headers ) ) {
-
 			return;
 		}
 
@@ -821,7 +750,7 @@ class Wprus_Api_Abstract {
 				$user_id = get_current_user_id();
 			} else {
 				$cookie  = filter_input( INPUT_COOKIE, 'wprus_user_pending_async_actions' );
-				$user_id = ( $cookie ) ? $this->decrypt_data( $cookie ) : false;
+				$user_id = ( $cookie ) ? $this->decrypt_data( hex2bin( $cookie ) ) : false;
 			}
 
 			$user    = ( $user_id ) ? get_user_by( 'ID', $user_id ) : false;
@@ -846,11 +775,11 @@ class Wprus_Api_Abstract {
 	/**
 	 * Fire a sync action
 	 *
-	 * @param string $url The remote website's URL
-	 * @param mixed $data The data to send
-	 * @param bool $blocking whether the request needs to wait for a response - default `false`
-	 * @param int $timeout the maximum time to wait for a response in seconds - default `1`
-	 * @param string $endpoint the endpoint to send the request to - default `null` ; will use the $endpoint attribute value of the instance
+	 * @param string $url The remote website's URL.
+	 * @param mixed  $data The data to send.
+	 * @param bool   $blocking whether the request needs to wait for a response - default `false`.
+	 * @param int    $timeout the maximum time to wait for a response in seconds - default `1`.
+	 * @param string $endpoint the endpoint to send the request to - default `null` ; will use the $endpoint attribute value of the instance.
 	 * @return array Response data
 	 */
 	public function fire_action( $url, $data, $blocking = false, $timeout = 1, $endpoint = null ) {
@@ -860,15 +789,39 @@ class Wprus_Api_Abstract {
 
 		do_action( 'wprus_before_firing_action', $endpoint, $url, $data );
 
-		$data     = apply_filters( 'wprus_action_data', $data, $endpoint, $url );
+		$data  = apply_filters( 'wprus_action_data', $data, $endpoint, $url );
+		$token = $this->get_token( $url, $data['username'], 'post' );
+
+		if ( false === $token ) {
+			Wprus_Logger::log(
+				sprintf(
+					// translators: %1$s is the username; %2$s is the action; %3$s is the remote site URL.
+					__( 'Could not obtain a token for username "%1$s"; action "%2$s" was not sent to %3$s.', 'wp-remote-users-sync' ),
+					$data['username'],
+					$endpoint,
+					$url
+				),
+				'warning',
+				'db_log'
+			);
+
+			return array(
+				'headers'          => array(),
+				'response_code'    => 0,
+				'response_message' => __( 'Action not sent because a security token could not be obtained.', 'wp-remote-users-sync' ),
+				'body'             => '',
+			);
+		}
+
 		$body     = array(
 			'wprusdata' => $this->encrypt_data( $data ),
-			'token'     => $this->get_token( $url, $data['username'], 'post' ),
+			'token'     => $token,
 		);
-		$response = wp_remote_post(
+		$response = wp_safe_remote_post(
 			trailingslashit( $url ) . 'wprus/' . trailingslashit( $endpoint ),
 			array(
-				'body'     => $body,
+				'headers'  => array( 'Content-Type' => 'application/json' ),
+				'body'     => wp_json_encode( $body ),
 				'blocking' => $blocking,
 				'compress' => true,
 				'timeout'  => $timeout,
@@ -897,9 +850,9 @@ class Wprus_Api_Abstract {
 	/**
 	 * Get security token for the specified remote site URL and username
 	 *
-	 * @param string $url The remote website's URL
-	 * @param string $username The WordPress user login name
-	 * @param string $method The request method - `'get'` or `'post'` ; if `'get'`, the token will not be stored ; default `'post'`
+	 * @param string $url The remote website's URL.
+	 * @param string $username The WordPress user login name.
+	 * @param string $method The request method - `'get'` or `'post'` ; if `'get'`, the token will not be stored ; default `'post'`.
 	 * @return string|bool The security token
 	 */
 	protected function get_token( $url, $username, $method = 'post' ) {
@@ -908,7 +861,6 @@ class Wprus_Api_Abstract {
 		$tokens_info = ( null !== $tokens_info && ! $tokens_info ) ? array() : $tokens_info;
 
 		if ( null === $tokens_info ) {
-
 			return false;
 		}
 
@@ -917,8 +869,11 @@ class Wprus_Api_Abstract {
 		}
 
 		if (
-			! isset( $tokens_info[ $url ] ) ||
-			$tokens_info[ $url ]['expiry'] <= time() - self::TOKEN_EXPIRY_BUFFER
+			! isset( $tokens_info[ $url ]['nonce'], $tokens_info[ $url ]['expiry'] ) ||
+			! is_string( $tokens_info[ $url ]['nonce'] ) ||
+			'' === $tokens_info[ $url ]['nonce'] ||
+			! is_numeric( $tokens_info[ $url ]['expiry'] ) ||
+			$tokens_info[ $url ]['expiry'] <= time() + self::TOKEN_EXPIRY_BUFFER
 		) {
 			$payload    = array(
 				'action'   => $this->endpoint,
@@ -944,7 +899,7 @@ class Wprus_Api_Abstract {
 	/**
 	 * Renew the security token for a specific payload
 	 *
-	 * @param array $payload The payload to send to the remote site
+	 * @param array $payload The payload to send to the remote site.
 	 * @return array|bool The security token information on success - `false` on failure
 	 */
 	protected function get_remote_token( $payload ) {
@@ -952,8 +907,8 @@ class Wprus_Api_Abstract {
 		if ( self::$can_request_token ) {
 			$timeout = apply_filters( 'wprus_request_token_timeout', 1 );
 
-			// translators: %s is the url of the caller
-			Wprus_Logger::log( sprintf( __( 'Renewing token for %s', 'wprus' ), $payload['base_url'] ), 'info', 'db_log' );
+			// translators: %s is the url of the caller.
+			Wprus_Logger::log( sprintf( __( 'Renewing token for %s', 'wp-remote-users-sync' ), $payload['base_url'] ), 'info', 'db_log' );
 		} else {
 			$timeout = apply_filters( 'wprus_request_token_retry_timeout', 5 );
 		}
@@ -962,9 +917,8 @@ class Wprus_Api_Abstract {
 		$response   = wp_remote_post(
 			trailingslashit( $payload['base_url'] ) . 'wprus/token/',
 			array(
-				'body'     => array(
-					'wprusdata' => $this->encrypt_data( $payload ),
-				),
+				'headers'  => array( 'Content-Type' => 'application/json' ),
+				'body'     => wp_json_encode( array( 'wprusdata' => $this->encrypt_data( $payload ) ) ),
 				'compress' => true,
 				'timeout'  => $timeout,
 			)
@@ -974,11 +928,15 @@ class Wprus_Api_Abstract {
 
 		if ( $body && 200 === wp_remote_retrieve_response_code( $response ) ) {
 			$token_info = json_decode( $body, true );
+
+			if ( ! is_array( $token_info ) || empty( $token_info['nonce'] ) || ! is_string( $token_info['nonce'] ) || ! isset( $token_info['expiry'] ) || ! is_numeric( $token_info['expiry'] ) || $token_info['expiry'] <= time() ) {
+				$token_info = false;
+			}
 		} elseif ( self::$can_request_token ) {
 			Wprus_Logger::log(
 				sprintf(
-					// translators: %s is the url of the caller
-					__( 'Failed to renew token for %s - retrying...', 'wprus' ),
+					// translators: %s is the url of the caller.
+					__( 'Failed to renew token for %s - retrying...', 'wp-remote-users-sync' ),
 					$payload['base_url']
 				),
 				'warning',
@@ -992,8 +950,8 @@ class Wprus_Api_Abstract {
 		if ( ! $token_info && ! self::$can_request_token ) {
 			Wprus_Logger::log(
 				sprintf(
-					// translators: %s is the url of the caller
-					__( 'Failed to renew token for %s', 'wprus' ),
+					// translators: %s is the url of the caller.
+					__( 'Failed to renew token for %s', 'wp-remote-users-sync' ),
 					$payload['base_url']
 				),
 				'alert',
@@ -1036,16 +994,94 @@ class Wprus_Api_Abstract {
 	}
 
 	/**
+	 * Choose an HTTP status from an action result.
+	 *
+	 * @param mixed    $result Action result.
+	 * @param int|null $status Status chosen before the action ran.
+	 * @return int HTTP status.
+	 */
+	protected function get_response_status( $result, $status = null ) {
+
+		if ( null === $status ) {
+
+			if ( is_wp_error( $result ) ) {
+				$error_data = $result->get_error_data();
+				$status     = is_array( $error_data ) && isset( $error_data['status'] ) ? absint( $error_data['status'] ) : 422;
+				$status     = $status >= 400 && $status <= 599 ? $status : 422;
+			} else {
+				$status = null === $result ? 500 : ( false === $result ? $this->response_status : 200 );
+			}
+		}
+
+		return $status;
+	}
+
+	/**
+	 * Set the error returned when an action fails.
+	 *
+	 * @param string $code Error code.
+	 * @param int    $status HTTP status.
+	 * @param array  $details Optional result details.
+	 * @return void
+	 */
+	protected function set_response_error( $code, $status, $details = array() ) {
+		$this->response_status = $status;
+		$this->response_error  = array( 'code' => $code );
+
+		if ( $details ) {
+			$this->response_error['details'] = $details;
+		}
+	}
+
+	/**
+	 * Send a JSON response and end the request.
+	 *
+	 * @param mixed    $result Action result.
+	 * @param int|null $status Status chosen before the action ran.
+	 * @return void This method ends the request.
+	 */
+	protected function send_response( $result, $status = null ) {
+		$status = $this->get_response_status( $result, $status );
+
+		if ( $status >= 200 && $status < 300 ) {
+			wp_send_json_success( $result, $status );
+		}
+
+		if ( is_wp_error( $result ) ) {
+			$error_data = $result->get_error_data();
+			$details    = is_array( $error_data ) ? ( $error_data['details'] ?? array_diff_key( $error_data, array( 'status' => true ) ) ) : array();
+			$error      = array(
+				'code'    => $result->get_error_code(),
+				'message' => $result->get_error_message(),
+			);
+
+			if ( $details ) {
+				$error['details'] = $details;
+			}
+
+			wp_send_json_error( $error, $status );
+		}
+
+		$error = $this->response_error;
+
+		if ( ! $error ) {
+			$error = array( 'code' => 'action_failed' );
+		}
+
+		wp_send_json_error( $error, $status );
+	}
+
+	/**
 	 * Set cookie helper
 	 *
-	 * @param string $name The name of the cookie
-	 * @param mixed $value The cookie value
-	 * @param int $expire The time the cookie expires ; this is a Unix timestamp so is in number of seconds since the epoch - default `0`
-	 * @return array|bool The security token information on success - `false` on failure
+	 * @param string $name The name of the cookie.
+	 * @param mixed  $value The cookie value.
+	 * @param int    $expire The time the cookie expires ; this is a Unix timestamp so is in number of seconds since the epoch - default `0`.
+	 * @return void No value is returned.
 	 */
 	protected function setcookie( $name, $value, $expire = 0 ) {
 
-		if ( ! headers_sent() ) {
+		if ( ! headers_sent( $file, $line ) ) {
 
 			if ( PHP_VERSION_ID < 70300 ) {
 				setcookie( $name, $value, $expire, COOKIEPATH ? COOKIEPATH . '; SameSite=None' : '/; SameSite=None', COOKIE_DOMAIN, true, false );
@@ -1064,8 +1100,7 @@ class Wprus_Api_Abstract {
 				);
 			}
 		} elseif ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
-			headers_sent( $file, $line );
-			trigger_error(  // @codingStandardsIgnoreLine
+			trigger_error(  // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_trigger_error
 				esc_html( $name . 'cookie cannot be set - headers already sent by ' . $file . 'on line' . $line ),
 				E_USER_NOTICE
 			);
@@ -1078,9 +1113,7 @@ class Wprus_Api_Abstract {
 	 * @return mixed The data
 	 */
 	protected function get_data_get() {
-		$data_get = $this->data['get'];
-
-		return $data_get;
+		return $this->data['get'];
 	}
 
 	/**
@@ -1089,9 +1122,7 @@ class Wprus_Api_Abstract {
 	 * @return mixed The data
 	 */
 	protected function get_data_post() {
-		$data_post = $this->data['post'];
-
-		return $data_post;
+		return $this->data['post'];
 	}
 
 	/**
@@ -1119,7 +1150,8 @@ class Wprus_Api_Abstract {
 
 	/**
 	 * Check whether the data received from remote site is valid
-	 * @param array The data to validate
+	 *
+	 * @param array $data The data to validate.
 	 * @return bool Whether the data is valid
 	 */
 	protected function validate( $data ) {
@@ -1134,8 +1166,9 @@ class Wprus_Api_Abstract {
 
 	/**
 	 * Sanitize data received from remote site
-	 * @param array The data to sanitize
-	 * @return bool The sanitized data
+	 *
+	 * @param array $data The data to sanitize.
+	 * @return array The sanitized data
 	 */
 	protected function sanitize( $data ) {
 		return $data;
@@ -1147,15 +1180,13 @@ class Wprus_Api_Abstract {
 	 * @return array The instance's endpoint entries
 	 */
 	protected function get_endpoints() {
-		return array(
-			$this->endpoint => $this->endpoint,
-		);
+		return array( $this->endpoint => $this->endpoint );
 	}
 
 	/**
 	 * Get the URL to redirect to when performing async actions requiring redirections
 	 *
-	 * @param string $ajax_fallback The URL to fallback to in case we're in an ajax request ; default false, which will result to home_url()
+	 * @param string $ajax_fallback The URL to fallback to in case we're in an ajax request ; default false, which will result to home_url().
 	 * @return string the current URL
 	 */
 	protected function get_redirect_url( $ajax_fallback = false ) {
@@ -1173,8 +1204,9 @@ class Wprus_Api_Abstract {
 	/**
 	 * Redirect the page to perform asyn actions with fallback output for javascript redirection
 	 *
-	 * @param array $actions The async actions to fire
-	 * @param int $user_id The ID of the user for which the actions are to be fired
+	 * @param array $actions The async actions to fire.
+	 * @param int   $user_id The ID of the user for which the actions are to be fired.
+	 * @return void No value is returned.
 	 */
 	protected function do_async_actions_redirect( $actions, $user_id ) {
 		$data                 = array_pop( $actions );
@@ -1184,19 +1216,31 @@ class Wprus_Api_Abstract {
 
 		unset( $data['url'] );
 
-		$data      = apply_filters( 'wprus_action_data', $data, $this->endpoint, $url );
+		$data  = apply_filters( 'wprus_action_data', $data, $this->endpoint, $url );
+		$token = $this->get_token( $url, $data['username'], 'get' );
+
+		if ( false === $token ) {
+			update_user_meta( $user_id, 'wprus_' . $this->endpoint . '_pending_async_actions', $actions );
+
+			if ( $actions ) {
+				$this->do_async_actions_redirect( $actions, $user_id );
+			}
+
+			return;
+		}
+
 		$args      = array(
 			'wprusdata' => rawurlencode( $this->encrypt_data( $data ) ),
-			'token'     => rawurlencode( $this->get_token( $url, $data['username'], 'get' ) ),
+			'token'     => rawurlencode( $token ),
 		);
-		$async_url = add_query_arg( $args, $async_url );
+		$async_url = apply_filters( 'wprus_async_url', add_query_arg( $args, $async_url ), $this->endpoint );
 		$output    = $this->get_async_action_output( $async_url, true );
 
 		update_user_meta( $user_id, 'wprus_' . $this->endpoint . '_pending_async_actions', $actions );
 		Wprus_Logger::log(
 			sprintf(
-				// translators: %1$s is the url of the endpoint ; %2$s is the action called
-				__( 'Ready to redirect to %1$s async URL in %2$s', 'wprus' ),
+				// translators: %1$s is the url of the endpoint ; %2$s is the action called.
+				__( 'Ready to redirect to %1$s async URL in %2$s', 'wp-remote-users-sync' ),
 				$async_url,
 				current_filter()
 			),
@@ -1205,17 +1249,18 @@ class Wprus_Api_Abstract {
 		);
 
 		if ( $this->is_silent_async_action_redirect() ) {
-			wp_redirect( $async_url, 303 );
+			wp_redirect( $async_url, 303 ); // phpcs:ignore WordPress.Security.SafeRedirect.wp_redirect_wp_redirect
 		}
 
-		echo $output; // @codingStandardsIgnoreLine
+		echo $output; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
 	}
 
 	/**
 	 * Print the markup used by async actions
 	 *
-	 * @param array $actions The async actions to fire
-	 * @param int $user_id The ID of the user for which the actions are to be fired
+	 * @param array $actions The async actions to fire.
+	 * @param int   $user_id The ID of the user for which the actions are to be fired.
+	 * @return void No value is returned.
 	 */
 	protected function print_async_actions_markup( $actions, $user_id ) {
 		$output = '';
@@ -1226,18 +1271,24 @@ class Wprus_Api_Abstract {
 
 			unset( $data['url'] );
 
-			$data      = apply_filters( 'wprus_action_data', $data, $this->endpoint, $url );
+			$data  = apply_filters( 'wprus_action_data', $data, $this->endpoint, $url );
+			$token = $this->get_token( $url, $data['username'], 'get' );
+
+			if ( false === $token ) {
+				continue;
+			}
+
 			$args      = array(
 				'wprusdata' => rawurlencode( $this->encrypt_data( $data ) ),
-				'token'     => rawurlencode( $this->get_token( $url, $data['username'], 'get' ) ),
+				'token'     => rawurlencode( $token ),
 			);
-			$async_url = add_query_arg( $args, $async_url );
+			$async_url = apply_filters( 'wprus_async_url', add_query_arg( $args, $async_url ), $this->endpoint );
 			$output   .= $this->get_async_action_output( $async_url );
 
 			Wprus_Logger::log(
 				sprintf(
-					// translators: %1$s is the url of the script ; %2$s is the action called
-					__( 'Added %1$s async URL in %2$s', 'wprus' ),
+					// translators: %1$s is the url of the script ; %2$s is the action called.
+					__( 'Added %1$s async URL in %2$s', 'wp-remote-users-sync' ),
 					$async_url,
 					current_filter()
 				),
@@ -1246,7 +1297,7 @@ class Wprus_Api_Abstract {
 			);
 		}
 
-		echo $output; // @codingStandardsIgnoreLine
+		echo $output; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
 		do_action( 'wprus_after_firing_async_actions', $this->endpoint, $actions, $user_id );
 		delete_user_meta( $user_id, 'wprus_' . $this->endpoint . '_pending_async_actions' );
 
@@ -1256,27 +1307,19 @@ class Wprus_Api_Abstract {
 	/**
 	 * Get the output needed to perform an async action
 	 *
-	 * @param string $async_url The URL of an action
-	 * @param bool $redirect Whether the page needs to be redirected - if true, gets the fallback output for javascript redirection ; if false, gets the iframe used to perform the action ; default false
+	 * @param string $async_url The URL of an action.
+	 * @param bool   $redirect Whether the page needs to be redirected - if true, gets the fallback output for javascript redirection ; if false, gets the iframe used to perform the action ; default false.
+	 * @return string HTML used for the asynchronous action.
 	 */
 	protected function get_async_action_output( $async_url, $redirect = false ) {
 
 		if ( ! $redirect ) {
-			return '<iframe style="display:none" src="' . $async_url . '"></iframe>'; // @codingStandardsIgnoreLine
+			return '<iframe style="display:none" src="' . $async_url . '"></iframe>'; // phpcs:ignor.
 		}
 
 		ob_start();
 
-		$template = apply_filters( // @codingStandardsIgnoreLine
-			'wprus_template_redirect-processing',
-			WPRUS_PLUGIN_PATH . 'inc/templates/redirect-processing.php'
-		);
-
-		if ( ! file_exists( $template ) ) {
-			$template = WPRUS_PLUGIN_PATH . 'inc/templates/redirect-processing.php';
-		}
-
-		require_once $template;
+		wprus_get_template( 'redirect-processing.php' );
 
 		$output  = ob_get_clean();
 		$search  = array(
@@ -1295,40 +1338,46 @@ class Wprus_Api_Abstract {
 
 		ob_start();
 
-		$template = apply_filters( // @codingStandardsIgnoreLine
-			'wprus_template_redirect-processing-script',
-			WPRUS_PLUGIN_PATH . 'inc/templates/redirect-processing-script.php'
+		wprus_get_template(
+			'redirect-processing-script.php',
+			array(
+				'async_url' => $async_url,
+				'output'    => $output,
+			)
 		);
 
-		if ( ! file_exists( $template ) ) {
-			$template = WPRUS_PLUGIN_PATH . 'inc/templates/redirect-processing-script.php';
-		}
-
-		require_once $template;
-
-		$output = ob_get_clean();
-
-		return $output;
+		return ob_get_clean();
 	}
 
 	/**
-	 * check if ip is in range
+	 * Check if an IP address is in a range.
 	 *
-	 * @param string $ip The ip address to check against the range
-	 * @param string $range The CIDR
+	 * @param string $ip The ip address to check against the range.
+	 * @param string $range The CIDR.
 	 * @return bool True if the ip is in range, false otherwise
 	 */
 	protected function cidr_match( $ip, $range ) {
-		list ($subnet, $bits) = explode('/', $range);
-		$ip = ip2long($ip);
-		$subnet = ip2long($subnet);
-		
-		if ( !$ip || !$subnet || !$bits ) {
-		  return false;
+		$parts = explode( '/', $range );
+
+		if ( 2 !== count( $parts ) || ! ctype_digit( $parts[1] ) || (int) $parts[1] > 32 ) {
+			return false;
 		}
-		
-		$mask = -1 << (32 - $bits);
-		$subnet &= $mask; // in case the supplied subnet was not correctly aligned
-		return ($ip & $mask) == $subnet;
+
+		$ip     = ip2long( $ip );
+		$subnet = ip2long( $parts[0] );
+		$bits   = (int) $parts[1];
+
+		if ( false === $ip || false === $subnet ) {
+			return false;
+		}
+
+		if ( 0 === $bits ) {
+			return true;
+		}
+
+		$mask    = -1 << ( 32 - $bits );
+		$subnet &= $mask; // in case the supplied subnet was not correctly aligned.
+
+		return ( $ip & $mask ) === $subnet;
 	}
 }
